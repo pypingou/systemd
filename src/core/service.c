@@ -151,6 +151,10 @@ static bool service_can_reload_extensions(Service *s, bool warn);
 
 static void service_set_state(Service *s, ServiceState state);
 
+static void service_stop_deadline_evaluation(Service *s);
+static void service_reset_all_deadlines(Service *s);
+static void service_free_all_deadlines(Service *s);
+
 static bool SERVICE_STATE_WITH_MAIN_PROCESS(ServiceState state) {
         return IN_SET(state,
                       SERVICE_START, SERVICE_START_POST,
@@ -5215,13 +5219,13 @@ static void service_free_all_deadlines(Service *s) {
 
 static int service_dispatch_deadline_eval(sd_event_source *source, usec_t usec, void *userdata) {
         Service *s = ASSERT_PTR(SERVICE(userdata));
-        usec_t now;
+        usec_t now_usec;
         unsigned n_running = 0;
         bool has_violation = false;
 
         assert(source == s->deadline_eval_source);
 
-        now = now_usec();
+        now_usec = now(CLOCK_MONOTONIC);
 
         LIST_FOREACH(deadlines, d, s->deadlines) {
                 if (!d->is_running)
@@ -5229,7 +5233,7 @@ static int service_dispatch_deadline_eval(sd_event_source *source, usec_t usec, 
 
                 n_running++;
 
-                usec_t elapsed = now - d->start_timestamp;
+                usec_t elapsed = now_usec - d->start_timestamp;
                 usec_t remaining = d->max_duration > elapsed ? d->max_duration - elapsed : 0;
 
                 /* Log debug info for deadlines approaching their limit */
@@ -5662,9 +5666,9 @@ static void service_notify_message(
                                                                 "Deadline '%s' started while already running (started %s ago), "
                                                                 "ignoring duplicate DEADLINE_START",
                                                                 e,
-                                                                FORMAT_TIMESPAN(now_usec() - d->start_timestamp, USEC_PER_MSEC));
+                                                                FORMAT_TIMESPAN(now(CLOCK_MONOTONIC) - d->start_timestamp, USEC_PER_MSEC));
                                         } else {
-                                                d->start_timestamp = now_usec();
+                                                d->start_timestamp = now(CLOCK_MONOTONIC);
                                                 d->is_running = true;
                                                 d->underrun = false;
 
@@ -5695,7 +5699,7 @@ static void service_notify_message(
                                 } else if (!d->is_running) {
                                         log_unit_warning(u, "DEADLINE_STOP for '%s' without matching DEADLINE_START, ignoring", e);
                                 } else {
-                                        usec_t elapsed = now_usec() - d->start_timestamp;
+                                        usec_t elapsed = now(CLOCK_MONOTONIC) - d->start_timestamp;
 
                                         /* Check for underrun (finished too early) */
                                         if (elapsed < d->min_duration) {

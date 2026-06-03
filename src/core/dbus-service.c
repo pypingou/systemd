@@ -134,7 +134,6 @@ static int property_get_deadlines(
                 sd_bus_error *reterr_error) {
 
         Service *s = ASSERT_PTR(userdata);
-        ServiceDeadline *d;
         int r;
 
         assert(bus);

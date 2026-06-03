@@ -6809,7 +6809,7 @@ int config_parse_deadline(
                           "Consider widening the acceptable range to avoid false violations.",
                           FORMAT_TIMESPAN(min_duration, USEC_PER_MSEC),
                           FORMAT_TIMESPAN(max_duration, USEC_PER_MSEC),
-                          FORMAT_TIMESPAN(max_duration - min_duration, USEC_PER_USEC));
+                          FORMAT_TIMESPAN(max_duration - min_duration, USEC_PER_MSEC));
                 /* Don't ignore, just warn */
         }
 
@@ -6840,11 +6840,11 @@ int config_parse_deadline(
         }
 
         /* Limit number of deadlines per service to avoid resource exhaustion */
-        #define MAX_DEADLINES_PER_SERVICE 50
+        #define MAX_DEADLINES_PER_SERVICE 50U
         if (n_deadlines >= MAX_DEADLINES_PER_SERVICE) {
                 log_syntax(unit, LOG_WARNING, filename, line, 0,
                           "Too many deadlines configured (limit %u), ignoring deadline '%s'.",
-                          MAX_DEADLINES_PER_SERVICE, name);
+                          (unsigned) MAX_DEADLINES_PER_SERVICE, name);
                 return 0;
         }
 
