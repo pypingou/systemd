@@ -124,6 +124,46 @@ static int property_get_refresh_on_reload(
         return sd_bus_message_append_strv(reply, l);
 }
 
+static int property_get_deadlines(
+                sd_bus *bus,
+                const char *path,
+                const char *interface,
+                const char *property,
+                sd_bus_message *reply,
+                void *userdata,
+                sd_bus_error *reterr_error) {
+
+        Service *s = ASSERT_PTR(userdata);
+        ServiceDeadline *d;
+        int r;
+
+        assert(bus);
+        assert(reply);
+
+        r = sd_bus_message_open_container(reply, 'a', "(sttbbt)");
+        if (r < 0)
+                return r;
+
+        LIST_FOREACH(deadlines, d, s->deadlines) {
+                usec_t elapsed = 0;
+
+                if (d->is_running)
+                        elapsed = now(CLOCK_MONOTONIC) - d->start_timestamp;
+
+                r = sd_bus_message_append(reply, "(sttbbt)",
+                                          d->name,
+                                          d->min_duration,
+                                          d->max_duration,
+                                          d->is_running,
+                                          d->underrun,
+                                          elapsed);
+                if (r < 0)
+                        return r;
+        }
+
+        return sd_bus_message_close_container(reply);
+}
+
 static int property_get_exit_status_set(
                 sd_bus *bus,
                 const char *path,
@@ -367,6 +407,9 @@ const sd_bus_vtable bus_service_vtable[] = {
         SD_BUS_PROPERTY("RuntimeRandomizedExtraUSec", "t", bus_property_get_usec, offsetof(Service, runtime_rand_extra_usec), SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("WatchdogUSec", "t", property_get_watchdog_usec, 0, 0),
         BUS_PROPERTY_DUAL_TIMESTAMP("WatchdogTimestamp", offsetof(Service, watchdog_timestamp), 0),
+        SD_BUS_PROPERTY("DeadlineMonitoring", "b", bus_property_get_bool, offsetof(Service, deadline_monitoring), SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("DeadlineEvaluationCycle", "t", bus_property_get_usec, offsetof(Service, deadline_eval_interval), SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("Deadlines", "a(sttbbt)", property_get_deadlines, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
         SD_BUS_PROPERTY("PermissionsStartOnly", "b", bus_property_get_bool, offsetof(Service, permissions_start_only), SD_BUS_VTABLE_PROPERTY_CONST|SD_BUS_VTABLE_HIDDEN), /* 😷 deprecated */
         SD_BUS_PROPERTY("RootDirectoryStartOnly", "b", bus_property_get_bool, offsetof(Service, root_directory_start_only), SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("RemainAfterExit", "b", bus_property_get_bool, offsetof(Service, remain_after_exit), SD_BUS_VTABLE_PROPERTY_CONST),
