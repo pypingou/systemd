@@ -462,6 +462,9 @@ Service.TimeoutStopFailureMode,               config_parse_service_timeout_failu
 Service.RuntimeMaxSec,                        config_parse_sec,                                   0,                                  offsetof(Service, runtime_max_usec)
 Service.RuntimeRandomizedExtraSec,            config_parse_sec,                                   0,                                  offsetof(Service, runtime_rand_extra_usec)
 Service.WatchdogSec,                          config_parse_sec,                                   0,                                  offsetof(Service, watchdog_usec)
+Service.DeadlineMonitoring,                   config_parse_bool,                                  0,                                  offsetof(Service, deadline_monitoring)
+Service.Deadline,                             config_parse_deadline,                              0,                                  0
+Service.DeadlineEvaluationCycle,              config_parse_sec,                                   0,                                  offsetof(Service, deadline_eval_interval)
 {# The following five only exist for compatibility, they moved into Unit, see above #}
 Service.StartLimitInterval,                   config_parse_sec,                                   0,                                  offsetof(Unit, start_ratelimit.interval)
 Service.StartLimitBurst,                      config_parse_unsigned,                              0,                                  offsetof(Unit, start_ratelimit.burst)

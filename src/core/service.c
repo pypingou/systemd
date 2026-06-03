@@ -83,10 +83,12 @@ static const UnitActiveState state_translation_table[_SERVICE_STATE_MAX] = {
         [SERVICE_MOUNTING]                   = UNIT_REFRESHING,
         [SERVICE_STOP]                       = UNIT_DEACTIVATING,
         [SERVICE_STOP_WATCHDOG]              = UNIT_DEACTIVATING,
+        [SERVICE_STOP_DEADLINE]              = UNIT_DEACTIVATING,
         [SERVICE_STOP_SIGTERM]               = UNIT_DEACTIVATING,
         [SERVICE_STOP_SIGKILL]               = UNIT_DEACTIVATING,
         [SERVICE_STOP_POST]                  = UNIT_DEACTIVATING,
         [SERVICE_FINAL_WATCHDOG]             = UNIT_DEACTIVATING,
+        [SERVICE_FINAL_DEADLINE]             = UNIT_DEACTIVATING,
         [SERVICE_FINAL_SIGTERM]              = UNIT_DEACTIVATING,
         [SERVICE_FINAL_SIGKILL]              = UNIT_DEACTIVATING,
         [SERVICE_FAILED]                     = UNIT_FAILED,
@@ -117,10 +119,12 @@ static const UnitActiveState state_translation_table_idle[_SERVICE_STATE_MAX] = 
         [SERVICE_MOUNTING]                   = UNIT_REFRESHING,
         [SERVICE_STOP]                       = UNIT_DEACTIVATING,
         [SERVICE_STOP_WATCHDOG]              = UNIT_DEACTIVATING,
+        [SERVICE_STOP_DEADLINE]              = UNIT_DEACTIVATING,
         [SERVICE_STOP_SIGTERM]               = UNIT_DEACTIVATING,
         [SERVICE_STOP_SIGKILL]               = UNIT_DEACTIVATING,
         [SERVICE_STOP_POST]                  = UNIT_DEACTIVATING,
         [SERVICE_FINAL_WATCHDOG]             = UNIT_DEACTIVATING,
+        [SERVICE_FINAL_DEADLINE]             = UNIT_DEACTIVATING,
         [SERVICE_FINAL_SIGTERM]              = UNIT_DEACTIVATING,
         [SERVICE_FINAL_SIGKILL]              = UNIT_DEACTIVATING,
         [SERVICE_FAILED]                     = UNIT_FAILED,
@@ -135,6 +139,7 @@ static const UnitActiveState state_translation_table_idle[_SERVICE_STATE_MAX] = 
 static int service_dispatch_inotify_io(sd_event_source *source, int fd, uint32_t events, void *userdata);
 static int service_dispatch_timer(sd_event_source *source, usec_t usec, void *userdata);
 static int service_dispatch_watchdog(sd_event_source *source, usec_t usec, void *userdata);
+static int service_dispatch_deadline_eval(sd_event_source *source, usec_t usec, void *userdata);
 static int service_dispatch_exec_io(sd_event_source *source, int fd, uint32_t events, void *userdata);
 
 static void service_enter_signal(Service *s, ServiceState state, ServiceResult f);
@@ -5121,6 +5126,81 @@ static void service_force_watchdog(Service *s) {
         service_enter_signal(s, SERVICE_STOP_WATCHDOG, SERVICE_FAILURE_WATCHDOG);
 }
 
+static ServiceDeadline* service_find_deadline(Service *s, const char *name) {
+        assert(s);
+        assert(name);
+
+        LIST_FOREACH(deadlines, d, s->deadlines)
+                if (streq(d->name, name))
+                        return d;
+
+        return NULL;
+}
+
+static int service_start_deadline_evaluation(Service *s) {
+        int r;
+
+        assert(s);
+
+        if (s->deadline_eval_source)
+                return 0;
+
+        if (s->deadline_eval_interval == 0)
+                s->deadline_eval_interval = 50 * USEC_PER_MSEC;  /* Default 50ms */
+
+        r = sd_event_add_time_relative(
+                        UNIT(s)->manager->event,
+                        &s->deadline_eval_source,
+                        CLOCK_MONOTONIC,
+                        s->deadline_eval_interval,
+                        0,
+                        service_dispatch_deadline_eval, s);
+        if (r < 0)
+                return log_unit_warning_errno(UNIT(s), r, "Failed to install deadline evaluation timer: %m");
+
+        (void) sd_event_source_set_description(s->deadline_eval_source, "deadline-eval");
+
+        return 0;
+}
+
+static void service_stop_deadline_evaluation(Service *s) {
+        assert(s);
+
+        s->deadline_eval_source = sd_event_source_disable_unref(s->deadline_eval_source);
+}
+
+static int service_dispatch_deadline_eval(sd_event_source *source, usec_t usec, void *userdata) {
+        Service *s = ASSERT_PTR(SERVICE(userdata));
+        usec_t now;
+
+        assert(source == s->deadline_eval_source);
+
+        now = now_usec();
+
+        LIST_FOREACH(deadlines, d, s->deadlines) {
+                if (!d->is_running)
+                        continue;
+
+                /* Check for overrun (deadline exceeded) */
+                usec_t elapsed = now - d->start_timestamp;
+                if (elapsed > d->max_duration) {
+                        log_unit_error(UNIT(s),
+                                      "Deadline '%s' exceeded (limit %s, actual %s)!",
+                                      d->name,
+                                      FORMAT_TIMESPAN(d->max_duration, USEC_PER_MSEC),
+                                      FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
+
+                        service_enter_signal(s, SERVICE_STOP_DEADLINE, SERVICE_FAILURE_DEADLINE);
+                        return 0;
+                }
+        }
+
+        /* Schedule next evaluation */
+        (void) sd_event_source_set_time_relative(s->deadline_eval_source, s->deadline_eval_interval);
+
+        return 0;
+}
+
 static bool service_notify_message_authorized(Service *s, PidRef *pid) {
         assert(s);
         assert(pidref_is_set(pid));
@@ -5489,6 +5569,55 @@ static void service_notify_message(
                         log_unit_warning(u, "Failed to parse WATCHDOG_USEC=%s", e);
                 else
                         service_override_watchdog_timeout(s, watchdog_override_usec);
+        }
+
+        /* Interpret DEADLINE_START= */
+        if (s->deadline_monitoring) {
+                e = strv_find_startswith(tags, "DEADLINE_START=");
+                if (e) {
+                        ServiceDeadline *d = service_find_deadline(s, e);
+                        if (!d)
+                                log_unit_warning(u, "Unknown deadline '%s', ignoring DEADLINE_START", e);
+                        else {
+                                d->start_timestamp = now_usec();
+                                d->is_running = true;
+                                d->underrun = false;
+
+                                /* Start evaluation timer if not already running */
+                                if (!s->deadline_eval_source)
+                                        (void) service_start_deadline_evaluation(s);
+
+                                log_unit_debug(u, "Deadline '%s' started", e);
+                        }
+                }
+
+                /* Interpret DEADLINE_STOP= */
+                e = strv_find_startswith(tags, "DEADLINE_STOP=");
+                if (e) {
+                        ServiceDeadline *d = service_find_deadline(s, e);
+                        if (!d || !d->is_running) {
+                                log_unit_warning(u, "DEADLINE_STOP for '%s' without matching START", e);
+                        } else {
+                                usec_t elapsed = now_usec() - d->start_timestamp;
+
+                                /* Check for underrun (finished too early) */
+                                if (elapsed < d->min_duration) {
+                                        log_unit_error(u,
+                                                      "Deadline '%s' finished too early (min %s, actual %s)!",
+                                                      d->name,
+                                                      FORMAT_TIMESPAN(d->min_duration, USEC_PER_MSEC),
+                                                      FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
+
+                                        service_enter_signal(s, SERVICE_STOP_DEADLINE, SERVICE_FAILURE_DEADLINE);
+                                        return;
+                                }
+
+                                /* Success - reset state */
+                                d->is_running = false;
+                                log_unit_debug(u, "Deadline '%s' completed successfully in %s",
+                                              d->name, FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
+                        }
+                }
         }
 
         /* Interpret RESTART_RESET=1 */

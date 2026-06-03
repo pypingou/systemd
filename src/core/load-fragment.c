@@ -6726,3 +6726,98 @@ int config_parse_protect_hostname(
         free_and_replace(c->private_hostname, h);
         return 1;
 }
+
+int config_parse_deadline(
+                const char *unit,
+                const char *filename,
+                unsigned line,
+                const char *section,
+                unsigned section_line,
+                const char *lvalue,
+                int ltype,
+                const char *rvalue,
+                void *data,
+                void *userdata) {
+
+        Service *s = ASSERT_PTR(userdata);
+        _cleanup_free_ char *name = NULL;
+        const char *p = rvalue;
+        usec_t min_duration, max_duration;
+        ServiceDeadline *d;
+        int r;
+
+        assert(filename);
+        assert(lvalue);
+
+        /* Parse format: Deadline=<name> <min_duration> <max_duration> */
+
+        r = extract_first_word(&p, &name, NULL, EXTRACT_UNQUOTE);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r,
+                          "Failed to extract deadline name from '%s', ignoring: %m", rvalue);
+                return 0;
+        }
+        if (r == 0 || isempty(name)) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                          "Deadline name cannot be empty, ignoring.");
+                return 0;
+        }
+
+        /* Parse minimum duration */
+        r = parse_sec(p, &min_duration);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r,
+                          "Failed to parse minimum duration from '%s', ignoring: %m", p);
+                return 0;
+        }
+
+        /* Find next word for maximum duration */
+        const char *min_end = p;
+        while (*min_end && !strchr(WHITESPACE, *min_end))
+                min_end++;
+        while (*min_end && strchr(WHITESPACE, *min_end))
+                min_end++;
+
+        /* Parse maximum duration */
+        r = parse_sec(min_end, &max_duration);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r,
+                          "Failed to parse maximum duration from '%s', ignoring: %m", min_end);
+                return 0;
+        }
+
+        if (min_duration > max_duration) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                          "Minimum duration (%s) cannot be greater than maximum duration (%s), ignoring.",
+                          FORMAT_TIMESPAN(min_duration, USEC_PER_MSEC),
+                          FORMAT_TIMESPAN(max_duration, USEC_PER_MSEC));
+                return 0;
+        }
+
+        /* Check if deadline already exists */
+        LIST_FOREACH(deadlines, existing, s->deadlines) {
+                if (streq(existing->name, name)) {
+                        /* Update existing deadline */
+                        existing->min_duration = min_duration;
+                        existing->max_duration = max_duration;
+                        return 0;
+                }
+        }
+
+        /* Create new deadline */
+        d = new(ServiceDeadline, 1);
+        if (!d)
+                return log_oom();
+
+        *d = (ServiceDeadline) {
+                .name = TAKE_PTR(name),
+                .min_duration = min_duration,
+                .max_duration = max_duration,
+                .is_running = false,
+                .underrun = false,
+        };
+
+        LIST_PREPEND(deadlines, s->deadlines, d);
+
+        return 0;
+}

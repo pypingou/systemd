@@ -85,6 +85,7 @@ typedef enum ServiceResult {
         SERVICE_FAILURE_SIGNAL,
         SERVICE_FAILURE_CORE_DUMP,
         SERVICE_FAILURE_WATCHDOG,
+        SERVICE_FAILURE_DEADLINE,  /* Failed due to deadline monitoring violation */
         SERVICE_FAILURE_START_LIMIT_HIT,
         SERVICE_FAILURE_OOM_KILL, /* OOM Kill by the Kernel or systemd-oomd */
         SERVICE_SKIP_CONDITION,
@@ -137,6 +138,19 @@ typedef struct ServiceExtraFD {
         char *fdname;
 } ServiceExtraFD;
 
+typedef struct ServiceDeadline {
+        char *name;              /* Deadline identifier */
+        usec_t min_duration;     /* Minimum acceptable duration in microseconds */
+        usec_t max_duration;     /* Maximum acceptable duration in microseconds */
+
+        /* Runtime state */
+        usec_t start_timestamp;  /* When DEADLINE_START was received */
+        bool is_running;         /* Currently timing a deadline */
+        bool underrun;           /* Finished too early flag */
+
+        LIST_FIELDS(struct ServiceDeadline, deadlines);
+} ServiceDeadline;
+
 typedef struct Service {
         Unit meta;
 
@@ -170,6 +184,12 @@ typedef struct Service {
         usec_t watchdog_override_usec;   /* the watchdog timeout requested by the service itself through sd_notify() */
         bool watchdog_override_enable;
         sd_event_source *watchdog_event_source;
+
+        /* Deadline monitoring */
+        LIST_HEAD(ServiceDeadline, deadlines);       /* List of configured deadlines */
+        sd_event_source *deadline_eval_source;       /* Periodic deadline evaluation timer */
+        usec_t deadline_eval_interval;               /* Evaluation cycle interval (default 50ms) */
+        bool deadline_monitoring;                    /* Whether deadline monitoring is enabled */
 
         ExecContext exec_context;
         KillContext kill_context;
