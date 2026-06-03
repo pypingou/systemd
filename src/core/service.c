@@ -610,6 +610,8 @@ static void service_done(Unit *u) {
         s->usb_function_strings = mfree(s->usb_function_strings);
 
         service_stop_watchdog(s);
+        service_stop_deadline_evaluation(s);
+        service_free_all_deadlines(s);
 
         s->timer_event_source = sd_event_source_disable_unref(s->timer_event_source);
         s->exec_fd_event_source = sd_event_source_disable_unref(s->exec_fd_event_source);
@@ -1575,6 +1577,15 @@ static void service_set_state(Service *s, ServiceState state) {
 
         if (!SERVICE_STATE_WITH_WATCHDOG(state))
                 service_stop_watchdog(s);
+
+        /* Stop deadline evaluation and reset deadline state when service is no longer running */
+        if (IN_SET(state,
+                   SERVICE_DEAD, SERVICE_FAILED,
+                   SERVICE_DEAD_BEFORE_AUTO_RESTART, SERVICE_FAILED_BEFORE_AUTO_RESTART,
+                   SERVICE_DEAD_RESOURCES_PINNED)) {
+                service_stop_deadline_evaluation(s);
+                service_reset_all_deadlines(s);
+        }
 
         if (state != SERVICE_MOUNTING) /* Just in case */
                 s->mount_request = sd_bus_message_unref(s->mount_request);
@@ -5169,9 +5180,44 @@ static void service_stop_deadline_evaluation(Service *s) {
         s->deadline_eval_source = sd_event_source_disable_unref(s->deadline_eval_source);
 }
 
+static ServiceDeadline* service_deadline_free(ServiceDeadline *d) {
+        if (!d)
+                return NULL;
+
+        free(d->name);
+        return mfree(d);
+}
+
+static void service_reset_deadline(ServiceDeadline *d) {
+        assert(d);
+
+        d->is_running = false;
+        d->underrun = false;
+        d->start_timestamp = 0;
+}
+
+static void service_reset_all_deadlines(Service *s) {
+        assert(s);
+
+        LIST_FOREACH(deadlines, d, s->deadlines)
+                service_reset_deadline(d);
+}
+
+static void service_free_all_deadlines(Service *s) {
+        assert(s);
+
+        while (s->deadlines) {
+                ServiceDeadline *d = s->deadlines;
+                LIST_REMOVE(deadlines, s->deadlines, d);
+                service_deadline_free(d);
+        }
+}
+
 static int service_dispatch_deadline_eval(sd_event_source *source, usec_t usec, void *userdata) {
         Service *s = ASSERT_PTR(SERVICE(userdata));
         usec_t now;
+        unsigned n_running = 0;
+        bool has_violation = false;
 
         assert(source == s->deadline_eval_source);
 
@@ -5181,18 +5227,45 @@ static int service_dispatch_deadline_eval(sd_event_source *source, usec_t usec, 
                 if (!d->is_running)
                         continue;
 
-                /* Check for overrun (deadline exceeded) */
+                n_running++;
+
                 usec_t elapsed = now - d->start_timestamp;
+                usec_t remaining = d->max_duration > elapsed ? d->max_duration - elapsed : 0;
+
+                /* Log debug info for deadlines approaching their limit */
+                if (remaining > 0 && remaining < d->max_duration / 10) {
+                        log_unit_debug(UNIT(s),
+                                      "Deadline '%s' approaching limit: %s elapsed, %s remaining (max %s)",
+                                      d->name,
+                                      FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC),
+                                      FORMAT_TIMESPAN(remaining, USEC_PER_MSEC),
+                                      FORMAT_TIMESPAN(d->max_duration, USEC_PER_MSEC));
+                }
+
+                /* Check for overrun (deadline exceeded) */
                 if (elapsed > d->max_duration) {
                         log_unit_error(UNIT(s),
-                                      "Deadline '%s' exceeded (limit %s, actual %s)!",
+                                      "Deadline '%s' exceeded (limit %s, actual %s, overrun %s)!",
                                       d->name,
                                       FORMAT_TIMESPAN(d->max_duration, USEC_PER_MSEC),
-                                      FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
+                                      FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC),
+                                      FORMAT_TIMESPAN(elapsed - d->max_duration, USEC_PER_MSEC));
 
-                        service_enter_signal(s, SERVICE_STOP_DEADLINE, SERVICE_FAILURE_DEADLINE);
-                        return 0;
+                        has_violation = true;
+                        break;  /* Stop checking, trigger failure */
                 }
+        }
+
+        if (has_violation) {
+                service_enter_signal(s, SERVICE_STOP_DEADLINE, SERVICE_FAILURE_DEADLINE);
+                return 0;
+        }
+
+        /* Stop evaluation timer if no deadlines are running */
+        if (n_running == 0) {
+                log_unit_debug(UNIT(s), "No active deadlines, stopping evaluation timer");
+                service_stop_deadline_evaluation(s);
+                return 0;
         }
 
         /* Schedule next evaluation */
@@ -5575,47 +5648,92 @@ static void service_notify_message(
         if (s->deadline_monitoring) {
                 e = strv_find_startswith(tags, "DEADLINE_START=");
                 if (e) {
-                        ServiceDeadline *d = service_find_deadline(s, e);
-                        if (!d)
-                                log_unit_warning(u, "Unknown deadline '%s', ignoring DEADLINE_START", e);
-                        else {
-                                d->start_timestamp = now_usec();
-                                d->is_running = true;
-                                d->underrun = false;
+                        /* Validate deadline name is not empty */
+                        if (isempty(e)) {
+                                log_unit_warning(u, "Empty deadline name in DEADLINE_START, ignoring");
+                        } else {
+                                ServiceDeadline *d = service_find_deadline(s, e);
+                                if (!d) {
+                                        log_unit_warning(u, "Unknown deadline '%s', ignoring DEADLINE_START", e);
+                                } else {
+                                        /* Check for reentrant call (deadline already running) */
+                                        if (d->is_running) {
+                                                log_unit_warning(u,
+                                                                "Deadline '%s' started while already running (started %s ago), "
+                                                                "ignoring duplicate DEADLINE_START",
+                                                                e,
+                                                                FORMAT_TIMESPAN(now_usec() - d->start_timestamp, USEC_PER_MSEC));
+                                        } else {
+                                                d->start_timestamp = now_usec();
+                                                d->is_running = true;
+                                                d->underrun = false;
 
-                                /* Start evaluation timer if not already running */
-                                if (!s->deadline_eval_source)
-                                        (void) service_start_deadline_evaluation(s);
+                                                /* Start evaluation timer if not already running */
+                                                if (!s->deadline_eval_source)
+                                                        (void) service_start_deadline_evaluation(s);
 
-                                log_unit_debug(u, "Deadline '%s' started", e);
+                                                log_unit_debug(u, "Deadline '%s' started (min=%s, max=%s)",
+                                                              e,
+                                                              FORMAT_TIMESPAN(d->min_duration, USEC_PER_MSEC),
+                                                              FORMAT_TIMESPAN(d->max_duration, USEC_PER_MSEC));
+                                        }
+                                }
                         }
                 }
 
                 /* Interpret DEADLINE_STOP= */
                 e = strv_find_startswith(tags, "DEADLINE_STOP=");
                 if (e) {
-                        ServiceDeadline *d = service_find_deadline(s, e);
-                        if (!d || !d->is_running) {
-                                log_unit_warning(u, "DEADLINE_STOP for '%s' without matching START", e);
+                        /* Validate deadline name is not empty */
+                        if (isempty(e)) {
+                                log_unit_warning(u, "Empty deadline name in DEADLINE_STOP, ignoring");
                         } else {
-                                usec_t elapsed = now_usec() - d->start_timestamp;
+                                ServiceDeadline *d = service_find_deadline(s, e);
 
-                                /* Check for underrun (finished too early) */
-                                if (elapsed < d->min_duration) {
-                                        log_unit_error(u,
-                                                      "Deadline '%s' finished too early (min %s, actual %s)!",
+                                if (!d) {
+                                        log_unit_warning(u, "DEADLINE_STOP for unknown deadline '%s', ignoring", e);
+                                } else if (!d->is_running) {
+                                        log_unit_warning(u, "DEADLINE_STOP for '%s' without matching DEADLINE_START, ignoring", e);
+                                } else {
+                                        usec_t elapsed = now_usec() - d->start_timestamp;
+
+                                        /* Check for underrun (finished too early) */
+                                        if (elapsed < d->min_duration) {
+                                                log_unit_error(u,
+                                                              "Deadline '%s' finished too early (min %s, actual %s)!",
+                                                              d->name,
+                                                              FORMAT_TIMESPAN(d->min_duration, USEC_PER_MSEC),
+                                                              FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
+
+                                                d->underrun = true;
+                                                d->is_running = false;
+
+                                                service_enter_signal(s, SERVICE_STOP_DEADLINE, SERVICE_FAILURE_DEADLINE);
+                                                return;
+                                        }
+
+                                        /* Check for overrun (should be caught by evaluation timer, but check here too) */
+                                        if (elapsed > d->max_duration) {
+                                                log_unit_error(u,
+                                                              "Deadline '%s' exceeded (max %s, actual %s)!",
+                                                              d->name,
+                                                              FORMAT_TIMESPAN(d->max_duration, USEC_PER_MSEC),
+                                                              FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
+
+                                                d->is_running = false;
+
+                                                service_enter_signal(s, SERVICE_STOP_DEADLINE, SERVICE_FAILURE_DEADLINE);
+                                                return;
+                                        }
+
+                                        /* Success - reset state */
+                                        d->is_running = false;
+                                        log_unit_debug(u, "Deadline '%s' completed successfully in %s (within %s-%s)",
                                                       d->name,
+                                                      FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC),
                                                       FORMAT_TIMESPAN(d->min_duration, USEC_PER_MSEC),
-                                                      FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
-
-                                        service_enter_signal(s, SERVICE_STOP_DEADLINE, SERVICE_FAILURE_DEADLINE);
-                                        return;
+                                                      FORMAT_TIMESPAN(d->max_duration, USEC_PER_MSEC));
                                 }
-
-                                /* Success - reset state */
-                                d->is_running = false;
-                                log_unit_debug(u, "Deadline '%s' completed successfully in %s",
-                                              d->name, FORMAT_TIMESPAN(elapsed, USEC_PER_MSEC));
                         }
                 }
         }

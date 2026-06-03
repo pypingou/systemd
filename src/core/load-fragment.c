@@ -6786,6 +6786,7 @@ int config_parse_deadline(
                 return 0;
         }
 
+        /* Validate min <= max */
         if (min_duration > max_duration) {
                 log_syntax(unit, LOG_WARNING, filename, line, 0,
                           "Minimum duration (%s) cannot be greater than maximum duration (%s), ignoring.",
@@ -6794,14 +6795,57 @@ int config_parse_deadline(
                 return 0;
         }
 
+        /* Validate min and max are not zero */
+        if (min_duration == 0 || max_duration == 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                          "Deadline durations cannot be zero, ignoring.");
+                return 0;
+        }
+
+        /* Validate reasonable window (min should be at least half of max to avoid too-tight constraints) */
+        if (min_duration > max_duration / 2 && max_duration - min_duration < USEC_PER_MSEC) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                          "Deadline window too narrow (min=%s, max=%s, window=%s). "
+                          "Consider widening the acceptable range to avoid false violations.",
+                          FORMAT_TIMESPAN(min_duration, USEC_PER_MSEC),
+                          FORMAT_TIMESPAN(max_duration, USEC_PER_MSEC),
+                          FORMAT_TIMESPAN(max_duration - min_duration, USEC_PER_USEC));
+                /* Don't ignore, just warn */
+        }
+
+        /* Validate name is not too long */
+        if (strlen(name) > 255) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                          "Deadline name too long (max 255 characters), ignoring.");
+                return 0;
+        }
+
         /* Check if deadline already exists */
+        unsigned n_deadlines = 0;
         LIST_FOREACH(deadlines, existing, s->deadlines) {
+                n_deadlines++;
                 if (streq(existing->name, name)) {
                         /* Update existing deadline */
+                        log_syntax(unit, LOG_DEBUG, filename, line, 0,
+                                  "Updating existing deadline '%s' (was min=%s max=%s, now min=%s max=%s)",
+                                  name,
+                                  FORMAT_TIMESPAN(existing->min_duration, USEC_PER_MSEC),
+                                  FORMAT_TIMESPAN(existing->max_duration, USEC_PER_MSEC),
+                                  FORMAT_TIMESPAN(min_duration, USEC_PER_MSEC),
+                                  FORMAT_TIMESPAN(max_duration, USEC_PER_MSEC));
                         existing->min_duration = min_duration;
                         existing->max_duration = max_duration;
                         return 0;
                 }
+        }
+
+        /* Limit number of deadlines per service to avoid resource exhaustion */
+        #define MAX_DEADLINES_PER_SERVICE 50
+        if (n_deadlines >= MAX_DEADLINES_PER_SERVICE) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                          "Too many deadlines configured (limit %u), ignoring deadline '%s'.",
+                          MAX_DEADLINES_PER_SERVICE, name);
+                return 0;
         }
 
         /* Create new deadline */
@@ -6813,11 +6857,24 @@ int config_parse_deadline(
                 .name = TAKE_PTR(name),
                 .min_duration = min_duration,
                 .max_duration = max_duration,
+                .start_timestamp = 0,
                 .is_running = false,
                 .underrun = false,
         };
 
+        /* Verify name was successfully transferred */
+        if (!d->name) {
+                free(d);
+                return log_oom();
+        }
+
         LIST_PREPEND(deadlines, s->deadlines, d);
+
+        log_syntax(unit, LOG_DEBUG, filename, line, 0,
+                  "Configured deadline '%s' with min=%s, max=%s",
+                  d->name,
+                  FORMAT_TIMESPAN(min_duration, USEC_PER_MSEC),
+                  FORMAT_TIMESPAN(max_duration, USEC_PER_MSEC));
 
         return 0;
 }
