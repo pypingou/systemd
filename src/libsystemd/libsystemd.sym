@@ -1100,6 +1100,9 @@ global:
         sd_event_source_set_io_pressure_period;
         sd_event_source_set_io_pressure_type;
         sd_json_parse_fd;
+        sd_notify_deadline_start;
+        sd_notify_deadline_start_usec;
+        sd_notify_deadline_stop;
         sd_varlink_call_and_upgrade;
         sd_varlink_reply_and_upgrade;
         sd_varlink_set_sentinel;
