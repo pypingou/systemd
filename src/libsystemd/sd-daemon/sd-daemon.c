@@ -869,3 +869,47 @@ finish:
         unsetenv_watchdog(unset_environment);
         return r;
 }
+
+_public_ int sd_notify_deadline_start(const char *name) {
+        char msg[256];
+        int r;
+
+        assert_return(name, -EINVAL);
+
+        r = snprintf(msg, sizeof(msg), "DEADLINE_START=%s", name);
+        if (r < 0 || (size_t) r >= sizeof(msg))
+                return -EINVAL;
+
+        return sd_notify(0, msg);
+}
+
+_public_ int sd_notify_deadline_start_usec(const char *name, usec_t min_usec, usec_t max_usec) {
+        char msg[512];
+        int r;
+
+        assert_return(name, -EINVAL);
+        assert_return(min_usec <= max_usec, -EINVAL);
+
+        r = snprintf(msg, sizeof(msg),
+                     "DEADLINE_START=%s\n"
+                     "DEADLINE_MIN_USEC=%" PRIu64 "\n"
+                     "DEADLINE_MAX_USEC=%" PRIu64,
+                     name, min_usec, max_usec);
+        if (r < 0 || (size_t) r >= sizeof(msg))
+                return -EINVAL;
+
+        return sd_notify(0, msg);
+}
+
+_public_ int sd_notify_deadline_stop(const char *name) {
+        char msg[256];
+        int r;
+
+        assert_return(name, -EINVAL);
+
+        r = snprintf(msg, sizeof(msg), "DEADLINE_STOP=%s", name);
+        if (r < 0 || (size_t) r >= sizeof(msg))
+                return -EINVAL;
+
+        return sd_notify(0, msg);
+}

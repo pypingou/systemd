@@ -342,6 +342,37 @@ int sd_booted(void);
 */
 int sd_watchdog_enabled(int unset_environment, uint64_t *usec);
 
+/*
+  Deadline monitoring helpers. These are convenience wrappers around
+  sd_notify() for the DEADLINE_START= and DEADLINE_STOP= protocol.
+
+  sd_notify_deadline_start() notifies systemd that a named deadline
+  has started. The deadline constraints (min/max duration) must be
+  configured in the service unit file via Deadline= directives.
+
+  sd_notify_deadline_start_usec() notifies systemd that a named deadline
+  has started and optionally specifies the min/max duration constraints
+  inline (in microseconds). This allows dynamic deadline configuration
+  without requiring unit file changes.
+
+  sd_notify_deadline_stop() notifies systemd that a named deadline
+  has completed. systemd will validate that the elapsed time is within
+  the configured [min, max] duration window.
+
+  Returns > 0 on success (notification sent), 0 if notifications are
+  not supported, or a negative errno-style error code on failure.
+
+  Example usage:
+    sd_notify_deadline_start("process_frame");
+    // do work that should take between min and max time
+    sd_notify_deadline_stop("process_frame");
+
+  See systemd.service(5) for deadline monitoring configuration.
+*/
+int sd_notify_deadline_start(const char *name);
+int sd_notify_deadline_start_usec(const char *name, uint64_t min_usec, uint64_t max_usec);
+int sd_notify_deadline_stop(const char *name);
+
 _SD_END_DECLARATIONS;
 
 #endif

@@ -1,0 +1,31 @@
+# Example systemd service using deadline monitoring
+# Place in /etc/systemd/system/ to use
+
+[Unit]
+Description=Deadline Monitoring Test Service
+After=network.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/deadline-test
+
+# Enable deadline monitoring
+DeadlineMonitoring=yes
+
+# Configure deadlines: name min max
+Deadline=process_frame 10ms 50ms
+Deadline=data_pipeline 5ms 20ms
+Deadline=sensor_read 2ms 15ms
+
+# How often to check for deadline violations (default 50ms)
+DeadlineEvaluationCycle=20ms
+
+# Traditional watchdog still works alongside deadline monitoring
+WatchdogSec=30s
+
+# Restart policy applies to deadline failures too
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
