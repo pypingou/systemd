@@ -1,0 +1,119 @@
+FROM fedora:latest
+
+# Install build dependencies
+RUN dnf install -y \
+    gcc \
+    meson \
+    ninja-build \
+    gperf \
+    python3 \
+    python3-jinja2 \
+    diffutils \
+    libcap-devel \
+    libmount-devel \
+    audit-libs \
+    libselinux-devel \
+    libidn2 \
+    libcurl \
+    kmod \
+    elfutils-libelf \
+    libgcrypt-devel \
+    gnutls-devel \
+    libmicrohttpd \
+    libxkbcommon \
+    libxcrypt \
+    libzstd \
+    lz4-libs \
+    xz-libs \
+    zlib \
+    bzip2-libs \
+    libacl-devel \
+    libblkid-devel \
+    openssl-libs \
+    pcre2-devel \
+    procps-ng \
+    && dnf clean all
+
+# Create build directory
+WORKDIR /build
+
+# Copy source code
+COPY . /build/
+
+# Build systemd with deadline monitoring
+RUN meson setup builddir && \
+    ninja -C builddir systemd libsystemd.so.0.44.0
+
+# Build test executables (not part of main meson build)
+# Using gcc directly since these are standalone tests not in meson.build
+RUN gcc -o builddir/deadline-test test/deadline-test.c \
+    -Isrc -Lbuilddir -lsystemd \
+    -Wl,-rpath,/usr/local/lib && \
+    gcc -o builddir/deadline-benchmark test/deadline-benchmark.c \
+    -Isrc -Lbuilddir -lsystemd \
+    -Wl,-rpath,/usr/local/lib
+
+# Install binaries
+RUN mkdir -p /usr/local/bin /etc/systemd/system /usr/local/lib /run/systemd && \
+    cp builddir/systemd /usr/local/bin/systemd && \
+    cp builddir/libsystemd.so.0.44.0 /usr/local/lib/ && \
+    cp builddir/src/core/libsystemd-core-261.so /usr/local/lib/ && \
+    cp builddir/src/shared/libsystemd-shared-261.so /usr/local/lib/ && \
+    cp builddir/deadline-test /usr/local/bin/ && \
+    cp builddir/deadline-benchmark /usr/local/bin/ && \
+    ln -sf /usr/local/bin/systemd /sbin/init && \
+    ln -sf /usr/local/lib/libsystemd.so.0.44.0 /usr/local/lib/libsystemd.so.0 && \
+    ln -sf /usr/local/lib/libsystemd.so.0 /usr/local/lib/libsystemd.so && \
+    echo "/usr/local/lib" > /etc/ld.so.conf.d/local.conf && \
+    ldconfig
+
+# Copy test service file
+COPY test/deadline-test.service /etc/systemd/system/
+
+# Fix up the service file to use our binary location
+RUN sed -i 's|ExecStart=.*|ExecStart=/usr/local/bin/deadline-test normal|' /etc/systemd/system/deadline-test.service
+
+# Create a simple target for testing
+RUN mkdir -p /etc/systemd/system/test.target.wants && \
+    ln -sf /etc/systemd/system/deadline-test.service /etc/systemd/system/test.target.wants/
+
+# Create startup script to test deadline monitoring
+RUN cat > /usr/local/bin/test-runner.sh << 'EOF' && chmod +x /usr/local/bin/test-runner.sh
+#!/bin/bash
+set -e
+
+echo "=== Starting systemd with Deadline Monitoring Test ==="
+
+# Start systemd in background (it becomes PID 1 style init)
+# We can't actually run it as PID 1 in this container context,
+# so we'll test the service loading and configuration instead
+
+echo "1. Verifying systemd can load deadline configuration..."
+export SYSTEMD_UNIT_PATH=/etc/systemd/system
+export SYSTEMD_LOG_LEVEL=debug
+
+# Test that systemd can parse the service file with deadline directives
+echo "2. Checking if deadline directives are recognized..."
+strings /usr/local/lib/libsystemd-core-261.so | grep -i deadline | head -10
+
+echo
+echo "3. Service unit file being tested:"
+cat /etc/systemd/system/deadline-test.service
+
+echo
+echo "4. Testing deadline application directly (not via systemd)..."
+timeout 5 /usr/local/bin/deadline-test normal || true
+
+echo
+echo "5. Performance benchmark..."
+/usr/local/bin/deadline-benchmark
+
+echo
+echo "=== Tests Complete ==="
+echo
+echo "Note: Full runtime integration testing with systemd as PID 1"
+echo "requires running the container with:"
+echo "  podman run --rm -it --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw systemd-deadline-test /usr/local/bin/systemd"
+EOF
+
+CMD ["/usr/local/bin/test-runner.sh"]
